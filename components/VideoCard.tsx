@@ -1,22 +1,30 @@
 "use client";
 
-import { useRef, useState, useEffect, type FormEvent } from "react";
-import { SquarePen, Trash, X } from "lucide-react";
+import { useRef, useState, useEffect, type DragEvent, type FormEvent } from "react";
+import { GripVertical, SquarePen, Trash, X } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { useRouter } from "next/navigation";
 import { Toaster, toast } from "react-hot-toast";
 
 type VideoItem = {
-    id: string;
+    id: number;
     client_name: string;
     category: string;
     url: string;
+    sort_order: number;
 };
 
-export function VideoCard({ video }: { video: VideoItem }) {
+type VideoCardProps = {
+    video: VideoItem;
+    isReordering: boolean;
+    onSwap: (sourceId: number, targetId: number) => Promise<void>;
+};
+
+export function VideoCard({ video, isReordering, onSwap }: VideoCardProps) {
 
     const supabase = createClient();
     const [isAdmin, setIsAdmin] = useState(false);
+    const [isDropTarget, setIsDropTarget] = useState(false);
 
     useEffect(() => {
         async function isAdmin() {
@@ -41,6 +49,52 @@ export function VideoCard({ video }: { video: VideoItem }) {
     const [editForm, setEditForm] = useState({ client_name: video.client_name, category: video.category });
     const [isSaving, setIsSaving] = useState(false);
     const [editError, setEditError] = useState("");
+
+    function handleDragStart(event: DragEvent<HTMLButtonElement>) {
+        if (!isAdmin || isReordering) {
+            event.preventDefault();
+            return;
+        }
+
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", String(video.id));
+        const handleBounds = event.currentTarget.getBoundingClientRect();
+        event.dataTransfer.setDragImage(
+            event.currentTarget,
+            handleBounds.width / 2,
+            handleBounds.height / 2
+        );
+    }
+
+    function handleDragOver(event: DragEvent<HTMLDivElement>) {
+        if (!isAdmin || isReordering) return;
+
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        setIsDropTarget(true);
+    }
+
+    async function handleDrop(event: DragEvent<HTMLDivElement>) {
+        event.preventDefault();
+        event.stopPropagation();
+        setIsDropTarget(false);
+
+        if (!isAdmin || isReordering) return;
+
+        const sourceId = Number(event.dataTransfer.getData("text/plain"));
+        if (!Number.isSafeInteger(sourceId) || sourceId <= 0) {
+            toast.error("Unable to identify the video being moved.");
+            return;
+        }
+        if (sourceId === video.id) return;
+
+        try {
+            await onSwap(sourceId, video.id);
+            toast.success("Video order updated");
+        } catch (swapError) {
+            toast.error(swapError instanceof Error ? swapError.message : "Unable to update video order");
+        }
+    }
 
     const startVideo = () => {
         const el = videoRef.current;
@@ -146,12 +200,17 @@ export function VideoCard({ video }: { video: VideoItem }) {
                 onMouseLeave={startVideo}
                 onFocus={stopVideo}
                 onBlur={startVideo}
+                onDragEnd={() => setIsDropTarget(false)}
+                onDragOver={handleDragOver}
+                onDragLeave={() => setIsDropTarget(false)}
+                onDrop={handleDrop}
                 tabIndex={0}
-                className="group relative aspect-square lg:aspect-4/5 rounded-2xl overflow-hidden cursor-pointer focus:outline-none"
+                className={`group relative aspect-square lg:aspect-4/5 rounded-2xl overflow-hidden cursor-pointer focus:outline-none ${isDropTarget ? "ring-4 ring-logo" : ""}`}
             >
                 <Toaster />
                 {video.url && (
                     <video
+                        draggable={false}
                         autoPlay
                         ref={videoRef}
                         src={video.url}
@@ -172,6 +231,16 @@ export function VideoCard({ video }: { video: VideoItem }) {
                 {isAdmin ?
                     <div className="absolute inset-0 bg-black/20 group-hover:bg-black group-active:bg-black/60 group-focus:bg-black/60 transition-colors duration-500 z-10 invisible cursor-pointer group-hover:visible flex flex-col justify-center items-center gap-4 md:gap-6 xl:gap-8 text-xl lg:text-2xl
                                 text-white">
+                        <button
+                            type="button"
+                            draggable={isAdmin && !isReordering}
+                            onDragStart={handleDragStart}
+                            aria-label="Drag to reorder video"
+                            title="Drag to reorder"
+                            className="rounded-xl border border-white px-4 py-2 flex items-center gap-3 cursor-grab active:cursor-grabbing hover:text-white hover:bg-logo"
+                        >
+                            Reorder <GripVertical />
+                        </button>
                         <button type="button"
                             onClick={() => handleEdit()}
                             className='rounded-xl border border-white hover:bg-white hover:text-black cursor-pointer transition-colors duration-300 px-4 py-2 flex items-center gap-3'>Edit <SquarePen /></button>

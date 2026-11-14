@@ -27,24 +27,39 @@ export default function VideoUploadForm({ onSuccess }: { onSuccess?: () => void 
         setUploading(true)
 
         try {
-            const { error: insertError } = await supabase.from('videos').insert({
-                url: embedToUrl(videoUrl),
-                ratio: ratio
-            })
+            const { data: insertedVideo, error: insertError } = await supabase
+                .from('videos')
+                .insert({
+                    url: embedToUrl(videoUrl),
+                    ratio: ratio
+                })
+                .select('id')
+                .single()
 
             if (insertError) {
                 setError(insertError.message)
-                setUploading(false)
+                return
+            }
+
+            const { error: sortOrderError } = await supabase
+                .from('videos')
+                .update({ sort_order: insertedVideo.id })
+                .eq('id', insertedVideo.id)
+                .select('id')
+                .single()
+
+            if (sortOrderError) {
+                setError(`Video was added, but its sort order could not be initialized: ${sortOrderError.message}`)
                 return
             }
 
             setVideoUrl('')
             setRatio('')
-            setUploading(false)
             onSuccess?.()
             router.push('/videography')
         } catch (err) {
-            setError('Something went wrong, please try again')
+            setError(err instanceof Error ? err.message : 'Something went wrong, please try again')
+        } finally {
             setUploading(false)
         }
     }

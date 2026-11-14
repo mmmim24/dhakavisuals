@@ -40,7 +40,6 @@ export default function VideoUploadForm({ onSuccess }: { onSuccess?: () => void 
 
             if (uploadError) {
                 setError(uploadError.message)
-                setUploading(false)
                 return
             }
 
@@ -48,26 +47,41 @@ export default function VideoUploadForm({ onSuccess }: { onSuccess?: () => void 
                 .from('thumbnail_videos')
                 .getPublicUrl(fileName)
 
-            const { error: insertError } = await supabase.from('thumbnail_videos').insert({
-                url: urlData.publicUrl,
-                client_name: clientName,
-                category: category
-            })
+            const { data: insertedVideo, error: insertError } = await supabase
+                .from('thumbnail_videos')
+                .insert({
+                    url: urlData.publicUrl,
+                    client_name: clientName,
+                    category: category
+                })
+                .select('id')
+                .single()
 
             if (insertError) {
                 setError(insertError.message)
-                setUploading(false)
+                return
+            }
+
+            const { error: sortOrderError } = await supabase
+                .from('thumbnail_videos')
+                .update({ sort_order: insertedVideo.id })
+                .eq('id', insertedVideo.id)
+                .select('id')
+                .single()
+
+            if (sortOrderError) {
+                setError(`Video was uploaded, but its sort order could not be initialized: ${sortOrderError.message}`)
                 return
             }
 
             setClientName('')
             setCategory('')
             setThumbnailVideo(null)
-            setUploading(false)
             onSuccess?.()
             router.push('/')
         } catch (err) {
-            setError('Something went wrong, please try again')
+            setError(err instanceof Error ? err.message : 'Something went wrong, please try again')
+        } finally {
             setUploading(false)
         }
     }

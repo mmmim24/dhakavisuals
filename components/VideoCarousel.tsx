@@ -1,12 +1,14 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, type DragEvent } from 'react';
 import { createClient } from '@/lib/supabase/client';
-import { Trash, SquarePen } from 'lucide-react';
+import { GripVertical, Trash, SquarePen } from 'lucide-react';
 import EditModal, { EditableVideo } from './EditVideoModal';
 import { Toaster, toast } from 'react-hot-toast';
 
-type Video = EditableVideo;
+type Video = EditableVideo & {
+    sort_order: number;
+};
 
 interface VideoCarouselProps {
     videos: Video[];
@@ -21,6 +23,145 @@ export default function VideoCarousel({ videos }: VideoCarouselProps) {
 
     const [currentIndex, setCurrentIndex] = useState(0);
     const [itemsPerPage, setItemsPerPage] = useState(1);
+    const [isReordering, setIsReordering] = useState(false);
+    const [isDragging, setIsDragging] = useState(false);
+    const [dropTargetId, setDropTargetId] = useState<number | null>(null);
+
+    function handleDragStart(event: DragEvent<HTMLButtonElement>, id: number) {
+        if (!isAdmin || isReordering) {
+            event.preventDefault();
+            return;
+        }
+
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', String(id));
+        const bounds = event.currentTarget.getBoundingClientRect();
+        event.dataTransfer.setDragImage(event.currentTarget, bounds.width / 2, bounds.height / 2);
+        setIsDragging(true);
+    }
+
+    function handleDragOver(event: DragEvent<HTMLDivElement>, id: number) {
+        if (!isAdmin || isReordering) return;
+
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        setDropTargetId(id);
+    }
+
+    async function handleDrop(event: DragEvent<HTMLDivElement>, targetId: number) {
+        event.preventDefault();
+        event.stopPropagation();
+        setDropTargetId(null);
+
+        if (!isAdmin || isReordering) return;
+
+        const sourceId = Number(event.dataTransfer.getData('text/plain'));
+        if (!Number.isSafeInteger(sourceId) || sourceId <= 0) {
+            toast.error('Unable to identify the video being moved.');
+            return;
+        }
+        if (sourceId === targetId) return;
+
+        const sourceVideo = videoItems.find((video) => video.id === sourceId);
+        const targetVideo = videoItems.find((video) => video.id === targetId);
+        if (!sourceVideo || !targetVideo) {
+            toast.error('Unable to find both videos. Refresh the page and try again.');
+            return;
+        }
+
+        setIsReordering(true);
+        try {
+            const { data: lastOrderedVideo, error: orderError } = await supabase
+                .from('videos')
+                .select('sort_order')
+                .order('sort_order', { ascending: false, nullsFirst: false })
+                .limit(1)
+                .maybeSingle();
+
+            if (orderError) {
+                throw new Error(`Unable to check video order: ${orderError.message}`);
+            }
+
+            const maxOrder = lastOrderedVideo?.sort_order
+                ?? Math.max(0, ...videoItems.map((video) => video.sort_order));
+            const temporaryOrder = maxOrder + 1;
+            if (!Number.isSafeInteger(temporaryOrder)) {
+                throw new Error('Unable to create a temporary order value for this swap.');
+            }
+
+            async function updateOrder(id: number, sortOrder: number) {
+                const { error } = await supabase
+                    .from('videos')
+                    .update({ sort_order: sortOrder })
+                    .eq('id', id)
+                    .select('id')
+                    .single();
+
+                if (error) throw new Error(error.message);
+            }
+
+            await updateOrder(sourceVideo.id, temporaryOrder);
+
+            try {
+                await updateOrder(targetVideo.id, sourceVideo.sort_order);
+            } catch (swapError) {
+                try {
+                    await updateOrder(sourceVideo.id, sourceVideo.sort_order);
+                } catch (rollbackError) {
+                    throw new Error(
+                        `Could not swap video order: ${getErrorMessage(swapError)}. Restoring the original order also failed: ${getErrorMessage(rollbackError)}. Refresh the page to reload the current order.`
+                    );
+                }
+                throw swapError;
+            }
+
+            try {
+                await updateOrder(sourceVideo.id, targetVideo.sort_order);
+            } catch (swapError) {
+                const rollbackErrors: string[] = [];
+                try {
+                    await updateOrder(targetVideo.id, targetVideo.sort_order);
+                } catch (rollbackError) {
+                    rollbackErrors.push(getErrorMessage(rollbackError));
+                }
+                try {
+                    await updateOrder(sourceVideo.id, sourceVideo.sort_order);
+                } catch (rollbackError) {
+                    rollbackErrors.push(getErrorMessage(rollbackError));
+                }
+
+                if (rollbackErrors.length) {
+                    throw new Error(
+                        `Could not swap video order: ${getErrorMessage(swapError)}. Restoring the original order also failed: ${rollbackErrors.join('; ')}. Refresh the page to reload the current order.`
+                    );
+                }
+                throw swapError;
+            }
+
+            setVideoItems((currentVideos) =>
+                currentVideos
+                    .map((video) => {
+                        if (video.id === sourceVideo.id) {
+                            return { ...video, sort_order: targetVideo.sort_order };
+                        }
+                        if (video.id === targetVideo.id) {
+                            return { ...video, sort_order: sourceVideo.sort_order };
+                        }
+                        return video;
+                    })
+                    .sort((first, second) => first.sort_order - second.sort_order)
+            );
+            toast.success('Video order updated');
+        } catch (swapError) {
+            toast.error(getErrorMessage(swapError));
+        } finally {
+            setIsReordering(false);
+        }
+    }
+
+    function getErrorMessage(error: unknown) {
+        return error instanceof Error ? error.message : 'Unknown error';
+    }
 
     // Handle window resize to determine visible items
     useEffect(() => {
@@ -75,7 +216,7 @@ export default function VideoCarousel({ videos }: VideoCarouselProps) {
 
     }
 
-    const handleSave = async (updatedVideo: Video) => {
+    const handleSave = async (updatedVideo: EditableVideo) => {
         const { error } = await supabase
             .from('videos')
             .update({
@@ -86,7 +227,7 @@ export default function VideoCarousel({ videos }: VideoCarouselProps) {
 
         if (error) throw new Error(error.message);
 
-        setVideoItems((currentVideos) => currentVideos.map((video) => video.id === updatedVideo.id ? updatedVideo : video));
+        setVideoItems((currentVideos) => currentVideos        .map((video) => video.id === updatedVideo.id ? { ...video, ...updatedVideo } : video));
         setEditingVideo(null);
     }
 
@@ -128,7 +269,17 @@ export default function VideoCarousel({ videos }: VideoCarouselProps) {
                     style={{ transform: `translateX(-${shiftPercentage}%)` }}
                 >
                     {videoItems.map((video) => (
-                        <div key={video.id} className="w-full my-auto md:w-1/2 lg:w-1/3 shrink-0 p-2">
+                        <div
+                            key={video.id}
+                            onDragOver={(event) => handleDragOver(event, video.id)}
+                            onDragLeave={() => setDropTargetId(null)}
+                            onDrop={(event) => handleDrop(event, video.id)}
+                            onDragEnd={() => {
+                                setIsDragging(false);
+                                setDropTargetId(null);
+                            }}
+                            className={`w-full my-auto md:w-1/2 lg:w-1/3 shrink-0 p-2 ${dropTargetId === video.id ? 'ring-4 ring-logo rounded-xl' : ''}`}
+                        >
                             {/* Aspect-video maintains 16:9 ratio for iframes */}
                             <div
                                 style={{ aspectRatio: video.ratio }}
@@ -139,11 +290,29 @@ export default function VideoCarousel({ videos }: VideoCarouselProps) {
                                     title={`${video.id}`}
                                     allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
                                     allowFullScreen
-                                    className="absolute top-0 left-0 w-full h-full border-none"
+                                    className={`absolute top-0 left-0 w-full h-full border-none ${isDragging ? 'pointer-events-none' : ''}`}
                                 ></iframe>
+                                {isAdmin && isDragging && (
+                                    <div
+                                        onDragOver={(event) => handleDragOver(event, video.id)}
+                                        onDragLeave={() => setDropTargetId(null)}
+                                        onDrop={(event) => handleDrop(event, video.id)}
+                                        className={`absolute inset-0 z-20 ${dropTargetId === video.id ? 'bg-logo/20' : 'bg-transparent'}`}
+                                    />
+                                )}
                                 {isAdmin &&
                                     <div className="absolute inset-0 bg-black/20 group-hover:bg-black group-active:bg-black/60 group-focus:bg-black/60 transition-colors duration-500 z-10 invisible cursor-pointer group-hover:visible flex flex-col justify-center items-center gap-4 md:gap-6 xl:gap-8 text-xl lg:text-2xl
                                 text-white">
+                                        <button
+                                            type="button"
+                                            draggable={!isReordering}
+                                            onDragStart={(event) => handleDragStart(event, video.id)}
+                                            aria-label="Drag to reorder video"
+                                            title="Drag to reorder"
+                                            className="rounded-xl border border-white px-4 py-2 flex items-center gap-3 cursor-grab active:cursor-grabbing hover:text-white hover:bg-logo"
+                                        >
+                                            Reorder <GripVertical />
+                                        </button>
                                         <button type="button" onClick={() => handleEdit(video.id)} className='rounded-xl border border-white hover:bg-white hover:text-black cursor-pointer transition-colors duration-300 px-4 py-2 flex items-center gap-3'>Edit <SquarePen /></button>
                                         <button type="button"
                                             onClick={() => handleRemove(video.id)}
