@@ -22,7 +22,8 @@ export default async function FolderPage({ params }: { params: Promise<{ slug: s
         .from('photos')
         .select('*', { count: 'exact' })
         .eq('folder', folderName)
-        .order('created_at', { ascending: true })
+        .order('sort_order', { ascending: true, nullsFirst: false })
+        .order('id', { ascending: true })
         .range(0, initial - 1);
 
     if (error) {

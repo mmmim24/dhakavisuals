@@ -22,7 +22,8 @@ export default async function Photography() {
     const carouselPhotos = (photos ?? []).map((photo) => ({
         id: photo.id,
         folder: photo.name,
-        url: photo.cover
+        url: photo.cover,
+        sort_order: photo.id,
     }));
 
     return (

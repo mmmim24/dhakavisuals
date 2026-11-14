@@ -4,13 +4,15 @@ import { useState, useEffect, useMemo, useRef } from 'react';
 import Image from 'next/image';
 import { createClient } from '@/lib/supabase/client';
 import { Toaster, toast } from 'react-hot-toast';
-import { SquarePen, Trash } from 'lucide-react';
+import { GripVertical, SquarePen, Trash } from 'lucide-react';
 import EditModal from './EditPhotoModal';
+import type { DragEvent } from 'react';
 
 export interface IPhoto {
     id: number;
     folder: string;
     url: string;
+    sort_order: number;
 }
 
 const MAX_PHOTOS_PER_ROW = 3;
@@ -48,6 +50,19 @@ function getPhotoRows(photos: IPhoto[], photoRatios: Record<number, number>, con
     return rows;
 }
 
+function normalizePhotoOrder(photos: IPhoto[]) {
+    return photos
+        .map((photo) => ({
+            ...photo,
+            sort_order: photo.sort_order > 0 ? photo.sort_order : photo.id,
+        }))
+        .sort((first, second) => first.sort_order - second.sort_order);
+}
+
+function getErrorMessage(error: unknown) {
+    return error instanceof Error ? error.message : 'Unknown error';
+}
+
 interface PhotoGridProps {
     folderName: string;
     initialPhotos: IPhoto[];
@@ -57,7 +72,7 @@ interface PhotoGridProps {
 
 export default function PhotoGrid({ folderName, initialPhotos, totalCount, initialCount }: PhotoGridProps) {
 
-    const [photos, setPhotos] = useState<IPhoto[]>(initialPhotos);
+    const [photos, setPhotos] = useState<IPhoto[]>(() => normalizePhotoOrder(initialPhotos));
     const [loading, setLoading] = useState(false);
     const [isAdmin, setIsAdmin] = useState(false);
     const [draggingFiles, setDraggingFiles] = useState(false);
@@ -67,12 +82,143 @@ export default function PhotoGrid({ folderName, initialPhotos, totalCount, initi
     const [editingPhoto, setEditingPhoto] = useState<IPhoto | null>(null);
     const [photoRatios, setPhotoRatios] = useState<Record<number, number>>({});
     const [containerWidth, setContainerWidth] = useState(0);
+    const [isReordering, setIsReordering] = useState(false);
+    const [dropTargetId, setDropTargetId] = useState<number | null>(null);
     const gridRef = useRef<HTMLDivElement>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const supabase = useMemo(() => createClient(), []);
 
     const hasMore = photos.length < count;
     const rows = getPhotoRows(photos, photoRatios, containerWidth || 1024);
+
+    function handleDragStart(event: DragEvent<HTMLButtonElement>, id: number) {
+        if (!isAdmin || isReordering) {
+            event.preventDefault();
+            return;
+        }
+
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', String(id));
+        const bounds = event.currentTarget.getBoundingClientRect();
+        event.dataTransfer.setDragImage(event.currentTarget, bounds.width / 2, bounds.height / 2);
+    }
+
+    function handleDragOver(event: DragEvent<HTMLDivElement>, id: number) {
+        if (!isAdmin || isReordering) return;
+
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        setDropTargetId(id);
+    }
+
+    async function handleDrop(event: DragEvent<HTMLDivElement>, targetId: number) {
+        event.preventDefault();
+        event.stopPropagation();
+        setDropTargetId(null);
+
+        if (!isAdmin || isReordering) return;
+
+        const sourceId = Number(event.dataTransfer.getData('text/plain'));
+        if (!Number.isSafeInteger(sourceId) || sourceId <= 0) {
+            toast.error('Unable to identify the photo being moved.');
+            return;
+        }
+        if (sourceId === targetId) return;
+
+        const sourcePhoto = photos.find((photo) => photo.id === sourceId);
+        const targetPhoto = photos.find((photo) => photo.id === targetId);
+        if (!sourcePhoto || !targetPhoto) {
+            toast.error('Unable to find both photos. Refresh the page and try again.');
+            return;
+        }
+
+        setIsReordering(true);
+        try {
+            const { data: lastOrderedPhoto, error: orderError } = await supabase
+                .from('photos')
+                .select('sort_order')
+                .order('sort_order', { ascending: false, nullsFirst: false })
+                .limit(1)
+                .maybeSingle();
+
+            if (orderError) {
+                throw new Error(`Unable to check photo order: ${orderError.message}`);
+            }
+
+            const maxOrder = lastOrderedPhoto?.sort_order
+                ?? Math.max(0, ...photos.map((photo) => photo.sort_order));
+            const temporaryOrder = maxOrder + 1;
+            if (!Number.isSafeInteger(temporaryOrder)) {
+                throw new Error('Unable to create a temporary order value for this swap.');
+            }
+
+            async function updateOrder(id: number, sortOrder: number) {
+                const { error } = await supabase
+                    .from('photos')
+                    .update({ sort_order: sortOrder })
+                    .eq('id', id)
+                    .select('id')
+                    .single();
+
+                if (error) throw new Error(error.message);
+            }
+
+            await updateOrder(sourcePhoto.id, temporaryOrder);
+
+            try {
+                await updateOrder(targetPhoto.id, sourcePhoto.sort_order);
+            } catch (swapError) {
+                try {
+                    await updateOrder(sourcePhoto.id, sourcePhoto.sort_order);
+                } catch (rollbackError) {
+                    throw new Error(
+                        `Could not swap photo order: ${getErrorMessage(swapError)}. Restoring the original order also failed: ${getErrorMessage(rollbackError)}. Refresh the page to reload the current order.`
+                    );
+                }
+                throw swapError;
+            }
+
+            try {
+                await updateOrder(sourcePhoto.id, targetPhoto.sort_order);
+            } catch (swapError) {
+                const rollbackErrors: string[] = [];
+                try {
+                    await updateOrder(targetPhoto.id, targetPhoto.sort_order);
+                } catch (rollbackError) {
+                    rollbackErrors.push(getErrorMessage(rollbackError));
+                }
+                try {
+                    await updateOrder(sourcePhoto.id, sourcePhoto.sort_order);
+                } catch (rollbackError) {
+                    rollbackErrors.push(getErrorMessage(rollbackError));
+                }
+
+                if (rollbackErrors.length) {
+                    throw new Error(
+                        `Could not swap photo order: ${getErrorMessage(swapError)}. Restoring the original order also failed: ${rollbackErrors.join('; ')}. Refresh the page to reload the current order.`
+                    );
+                }
+                throw swapError;
+            }
+
+            setPhotos((currentPhotos) => normalizePhotoOrder(
+                currentPhotos.map((photo) => {
+                    if (photo.id === sourcePhoto.id) {
+                        return { ...photo, sort_order: targetPhoto.sort_order };
+                    }
+                    if (photo.id === targetPhoto.id) {
+                        return { ...photo, sort_order: sourcePhoto.sort_order };
+                    }
+                    return photo;
+                })
+            ));
+            toast.success('Photo order updated');
+        } catch (swapError) {
+            toast.error(getErrorMessage(swapError));
+        } finally {
+            setIsReordering(false);
+        }
+    }
 
     useEffect(() => {
         const grid = gridRef.current;
@@ -89,18 +235,24 @@ export default function PhotoGrid({ folderName, initialPhotos, totalCount, initi
     async function loadMore() {
         setLoading(true);
 
-        const { data } = await supabase
-            .from('photos')
-            .select('*')
-            .eq('folder', folderName)
-            .order('created_at', { ascending: true })
-            .range(photos.length, photos.length + initialCount - 1);
+        try {
+            const { data, error } = await supabase
+                .from('photos')
+                .select('*')
+                .eq('folder', folderName)
+                .order('sort_order', { ascending: true, nullsFirst: false })
+                .order('id', { ascending: true })
+                .range(photos.length, photos.length + initialCount - 1);
 
-        if (data) {
-            setPhotos((prev) => [...prev, ...data]);
+            if (error) throw new Error(error.message);
+            if (data) {
+                setPhotos((currentPhotos) => normalizePhotoOrder([...currentPhotos, ...data]));
+            }
+        } catch (error) {
+            toast.error(`Unable to load more photos: ${getErrorMessage(error)}`);
+        } finally {
+            setLoading(false);
         }
-
-        setLoading(false);
     }
 
     useEffect(() => {
@@ -165,18 +317,41 @@ export default function PhotoGrid({ folderName, initialPhotos, totalCount, initi
                     const { data: urlData } = supabase.storage
                         .from('photos')
                         .getPublicUrl(fileName);
-                    const { data: photo, error: insertError } = await supabase
+                    const { data: insertedPhoto, error: insertError } = await supabase
                         .from('photos')
                         .insert({ folder: folderName, url: urlData.publicUrl })
-                        .select('id, folder, url')
+                        .select('id')
                         .single();
 
-                    if (insertError || !photo) {
+                    if (insertError || !insertedPhoto) {
                         const { error: cleanupError } = await supabase.storage
                             .from('photos')
                             .remove([fileName]);
                         const cleanupMessage = cleanupError ? ` Storage cleanup failed: ${cleanupError.message}` : '';
                         failures.push(`${file.name}: ${insertError?.message ?? 'Unable to save photo record.'}${cleanupMessage}`);
+                        continue;
+                    }
+
+                    const { data: photo, error: orderError } = await supabase
+                        .from('photos')
+                        .update({ sort_order: insertedPhoto.id })
+                        .eq('id', insertedPhoto.id)
+                        .select('id, folder, url, sort_order')
+                        .single();
+
+                    if (orderError || !photo) {
+                        const { error: deleteError } = await supabase
+                            .from('photos')
+                            .delete()
+                            .eq('id', insertedPhoto.id);
+                        const { error: cleanupError } = await supabase.storage
+                            .from('photos')
+                            .remove([fileName]);
+                        const cleanupMessages = [
+                            deleteError ? ` Database cleanup failed: ${deleteError.message}` : '',
+                            cleanupError ? ` Storage cleanup failed: ${cleanupError.message}` : '',
+                        ].join('');
+                        failures.push(`${file.name}: Unable to initialize photo order: ${orderError?.message ?? 'No photo record was returned.'}.${cleanupMessages}`);
                         continue;
                     }
 
@@ -187,7 +362,7 @@ export default function PhotoGrid({ folderName, initialPhotos, totalCount, initi
             }
 
             if (uploadedPhotos.length > 0) {
-                setPhotos((currentPhotos) => [...currentPhotos, ...uploadedPhotos]);
+                setPhotos((currentPhotos) => normalizePhotoOrder([...currentPhotos, ...uploadedPhotos]));
                 setCount((currentCount) => currentCount + uploadedPhotos.length);
             }
 
@@ -322,10 +497,15 @@ export default function PhotoGrid({ folderName, initialPhotos, totalCount, initi
                             return (
                                 <div
                                     key={photo.id}
-                                    className="group relative min-w-0 overflow-hidden rounded-md"
+                                    onDragOver={(event) => handleDragOver(event, photo.id)}
+                                    onDragLeave={() => setDropTargetId(null)}
+                                    onDrop={(event) => handleDrop(event, photo.id)}
+                                    onDragEnd={() => setDropTargetId(null)}
+                                    className={`group relative min-w-0 overflow-hidden rounded-md ${dropTargetId === photo.id ? 'ring-4 ring-logo' : ''}`}
                                     style={{ flex: `${ratio} 1 0%`, aspectRatio: ratio }}
                                 >
                                     <Image
+                                        draggable={false}
                                         src={photo.url}
                                         alt={photo.folder ?? ''}
                                         fill
@@ -346,6 +526,16 @@ export default function PhotoGrid({ folderName, initialPhotos, totalCount, initi
                                     />
                                     {isAdmin &&
                                         <div className="absolute inset-0 z-10 invisible flex flex-col items-center justify-center gap-4 bg-black/20 text-xl text-white transition-colors duration-500 group-hover:visible group-hover:bg-black group-active:bg-black/60 group-focus:bg-black/60 md:gap-6 lg:text-2xl xl:gap-8">
+                                            <button
+                                                type="button"
+                                                draggable={!isReordering}
+                                                onDragStart={(event) => handleDragStart(event, photo.id)}
+                                                aria-label="Drag to reorder photo"
+                                                title="Drag to reorder"
+                                                className="flex cursor-grab items-center gap-3 rounded-xl border border-white px-4 py-2 active:cursor-grabbing hover:bg-logo"
+                                            >
+                                                Reorder <GripVertical />
+                                            </button>
                                             <button type="button"
                                                 onClick={() => handleEdit(photo.id)}
                                                 className='flex cursor-pointer items-center gap-3 rounded-xl border border-white px-4 py-2 transition-colors duration-300 hover:bg-white hover:text-black'>Edit <SquarePen /></button>
