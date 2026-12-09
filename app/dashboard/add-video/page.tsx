@@ -31,7 +31,8 @@ export default function VideoUploadForm({ onSuccess }: { onSuccess?: () => void 
                 .from('videos')
                 .insert({
                     url: embedToUrl(videoUrl),
-                    ratio: ratio
+                    ratio: ratio,
+                    sort_order: 0,
                 })
                 .select('id')
                 .single()
