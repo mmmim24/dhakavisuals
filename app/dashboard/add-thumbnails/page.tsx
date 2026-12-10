@@ -52,7 +52,8 @@ export default function VideoUploadForm({ onSuccess }: { onSuccess?: () => void 
                 .insert({
                     url: urlData.publicUrl,
                     client_name: clientName,
-                    category: category
+                    category: category,
+                    sort_order: 0
                 })
                 .select('id')
                 .single()

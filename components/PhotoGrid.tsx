@@ -317,9 +317,14 @@ export default function PhotoGrid({ folderName, initialPhotos, totalCount, initi
                     const { data: urlData } = supabase.storage
                         .from('photos')
                         .getPublicUrl(fileName);
+
                     const { data: insertedPhoto, error: insertError } = await supabase
                         .from('photos')
-                        .insert({ folder: folderName, url: urlData.publicUrl })
+                        .insert({
+                            folder: folderName,
+                            url: urlData.publicUrl,
+                            sort_order: 0
+                        })
                         .select('id')
                         .single();
 
@@ -449,9 +454,8 @@ export default function PhotoGrid({ folderName, initialPhotos, totalCount, initi
                             setDraggingFiles(false);
                             void uploadPhotos(event.dataTransfer.files);
                         }}
-                        className={`rounded-xl border-2 border-dashed p-8 text-center transition-colors ${
-                            draggingFiles ? 'border-logo bg-logo/10' : 'border-zinc-400'
-                        } ${uploading ? 'opacity-60' : ''}`}
+                        className={`rounded-xl border-2 border-dashed p-8 text-center transition-colors ${draggingFiles ? 'border-logo bg-logo/10' : 'border-zinc-400'
+                            } ${uploading ? 'opacity-60' : ''}`}
                     >
                         <p className="font-semibold">Drag and drop photos into this album</p>
                         <p className="mt-2 text-sm text-neutral-500">You can select or drop multiple image files.</p>
